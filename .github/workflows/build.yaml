@@ -11,7 +11,9 @@ permissions:
 jobs:
   build-and-release:
     runs-on: windows-latest
-    shell: pwsh
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       # 1. Checkout your repository (if you have pyproject.toml / uv.lock in the root)

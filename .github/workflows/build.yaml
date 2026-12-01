@@ -1,0 +1,91 @@
+name: Build TEI on Windows
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write # Required to push tags and create GitHub Releases
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    shell: pwsh
+
+    steps:
+      # 1. Checkout your repository (if you have pyproject.toml / uv.lock in the root)
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      # 1a. Setup uv (Official Astral action)
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+
+      # 1b. Setup Rust toolchain
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Optional: Sync Python/CUDA wheels if defined in your repo's pyproject.toml
+      - name: Install Python dependencies
+        run: uv sync
+
+      # 2. Clone text-embeddings-inference into third_party/TEI
+      - name: Clone Text Embeddings Inference
+        run: |
+          git clone https://github.com/huggingface/text-embeddings-inference third_party/TEI
+
+      # 3. Resolve relative CUDA_HOME from the uv-installed package, write to .env, and build
+      - name: Configure CUDA_HOME and Build TEI
+        working-directory: third_party/TEI
+        run: |
+          # Locate the installed nvidia CUDA package directory inside .venv (e.g. cu12 / cu13 / cuda_runtime)
+          $cudaPkg = Get-ChildItem -Path "..\..\.venv\Lib\site-packages\nvidia" -Directory |
+            Where-Object { $_.Name -match "^(cu\d+|cuda_runtime|cuda_nvcc)$" } |
+            Select-Object -First 1
+
+          if (-not $cudaPkg) {
+            Write-Error "Could not find an NVIDIA CUDA package in .venv\Lib\site-packages\nvidia"
+            exit 1
+          }
+
+          # Compute the relative path from third_party/TEI to the CUDA directory
+          $relCudaHome = [System.IO.Path]::GetRelativePath((Get-Location).Path, $cudaPkg.FullName)
+          
+          # Write CUDA_HOME into .env (using forward slashes so dotenvy parses it cleanly)
+          $envLine = "CUDA_HOME=$($relCudaHome -replace '\\', '/')"
+          Set-Content -Path ".env" -Value $envLine -Encoding UTF8
+          Write-Host "Generated .env -> $envLine"
+
+          # Load .env via uv and compile TEI with candle-cuda
+          uv run --env-file .env cargo install --path router -F candle-cuda
+
+      # 4a. Zip the entire built TEI repository
+      - name: Archive built TEI repository
+        run: |
+          # Using tar.exe (built into Windows 10/11 & Server runners) to zip the directory reliably
+          tar.exe -a -cf tei-windows-built.zip -C third_party TEI
+
+      # 4b. Create and push a Git tag at this commit
+      - name: Create and Push Tag
+        id: create_tag
+        run: |
+          $tagName = "v$(Get-Date -Format 'yyyy.MM.dd')-$($env:GITHUB_RUN_NUMBER)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a $tagName -m "Automated TEI Windows Build $tagName"
+          git push origin $tagName
+          echo "tag_name=$tagName" >> $env:GITHUB_OUTPUT
+
+      # 4c. Create GitHub Release and upload the zipped TEI repo
+      - name: Create Release and Upload Artifact
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.create_tag.outputs.tag_name }}
+          name: "TEI Windows Build (${{ steps.create_tag.outputs.tag_name }})"
+          generate_release_notes: true
+          files: |
+            tei-windows-built.zip
+
